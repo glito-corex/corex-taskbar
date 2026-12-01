@@ -64,6 +64,7 @@ extern "system" {
     fn PostMessageW(h: isize, m: u32, w: usize, l: isize) -> i32;
     fn RegisterHotKey(h: isize, id: i32, m: u32, vk: u32) -> i32;
     fn MessageBoxW(h: isize, t: *const u16, c: *const u16, f: u32) -> i32;
+    fn ChangeWindowMessageFilterEx(h: isize, m: u32, a: u32, p: *mut u8) -> i32;
 }
 #[link(name = "gdi32", kind = "raw-dylib")]
 extern "system" {
@@ -97,6 +98,8 @@ extern "system" {
     fn CreateMutexW(a: *const u8, own: i32, name: *const u16) -> isize;
     fn GetLastError() -> u32;
     fn GetModuleFileNameW(h: isize, buf: *mut u16, n: u32) -> u32;
+    fn CloseHandle(h: isize) -> i32;
+    fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> isize;
 }
 #[link(name = "advapi32", kind = "raw-dylib")]
 extern "system" {
@@ -106,6 +109,8 @@ extern "system" {
     fn RegQueryValueExW(h: isize, name: *const u16, res: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> i32;
     fn RegDeleteValueW(h: isize, name: *const u16) -> i32;
     fn RegCloseKey(h: isize) -> i32;
+    fn OpenProcessToken(h: isize, access: u32, tok: *mut isize) -> i32;
+    fn GetTokenInformation(tok: isize, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
 }
 
 // ============================== Constantes ==============================
@@ -365,6 +370,18 @@ unsafe fn open(s: &str, params: Option<&str>, show: i32) -> isize {
     let p = params.map(w);
     ShellExecuteW(0, w("open").as_ptr(), w(s).as_ptr(), p.as_ref().map_or(null(), |v| v.as_ptr()), null(), show)
 }
+// L'app tourne en admin : pour que les programmes lancés NE soient PAS admin, on passe par explorer.exe
+// (le shell déjà en cours, non élevé, ouvre la cible à notre place).
+unsafe fn open_user(t: &str) {
+    let arg = if t.starts_with("shell:") || t.starts_with("ms-settings:") { t.to_string() } else { format!("\"{}\"", t) };
+    ShellExecuteW(0, w("open").as_ptr(), w("explorer.exe").as_ptr(), w(&arg).as_ptr(), null(), 1);
+}
+unsafe fn open_term() {
+    let la = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let wt = format!("{}\\Microsoft\\WindowsApps\\wt.exe", la);
+    if std::fs::symlink_metadata(&wt).is_ok() { open_user(&wt) }
+    else { open_user(&format!("{}\\System32\\cmd.exe", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()))) }
+}
 unsafe fn combo(keys: &[u8]) {
     for &k in keys { keybd_event(k, 0, 0, 0) }
     for &k in keys.iter().rev() { keybd_event(k, 0, 2, 0) }
@@ -375,12 +392,12 @@ unsafe fn action(a: &mut App, i: usize) {
     match i {
         1 => combo(&[0x5B, 0x44]),        // Win+D  : afficher le bureau
         2 => combo(&[0x5B, 0x09]),        // Win+Tab: vue des tâches
-        3 => { open("shell:Downloads", None, 1); }
+        3 => open_user("shell:Downloads"),
         4 => combo(&[0x5B, 0x56]),        // Win+V  : historique du presse-papiers
         5 => combo(&[0x5B, 0x10, 0x53]),  // Win+Shift+S : capture d'écran
-        6 => { open("shell:RecycleBinFolder", None, 1); }
-        7 => { if open("wt.exe", None, 1) <= 32 { open("cmd.exe", None, 1); } }
-        _ => { open("ms-settings:", None, 1); }
+        6 => open_user("shell:RecycleBinFolder"),
+        7 => open_term(),
+        _ => open_user("ms-settings:"),
     }
 }
 
@@ -577,7 +594,7 @@ unsafe fn menu_free() {
     trim();
 }
 unsafe fn launch(a: &mut App, i: usize) {
-    ShellExecuteW(0, w("open").as_ptr(), a.entries[i].path.as_ptr(), null(), null(), 1);
+    { let p = &a.entries[i].path; open_user(&String::from_utf16_lossy(&p[..p.len() - 1])); }
     menu_hide();
 }
 unsafe extern "system" fn menu_proc(h: isize, m: u32, wp: usize, lp: isize) -> isize {
@@ -671,22 +688,73 @@ unsafe fn set_done() {
         let v = 1u32; RegSetValueExW(k, w("Setup").as_ptr(), 0, 4, &v as *const u32 as *const u8, 4); RegCloseKey(k);
     }
 }
+unsafe fn is_elevated() -> bool {
+    let mut tok = 0isize;
+    if OpenProcessToken(GetCurrentProcess(), 8, &mut tok) == 0 { return false }
+    let (mut e, mut ret) = (0u32, 0u32);
+    let r = GetTokenInformation(tok, 20, &mut e as *mut u32 as *mut u8, 4, &mut ret); // TokenElevation
+    CloseHandle(tok); r != 0 && e != 0
+}
+// Une instance admin est déjà là ? (un process non élevé n'a pas accès au mutex -> erreur 5 = "existe")
+unsafe fn already_running() -> bool {
+    let h = OpenMutexW(0x10_0000, 0, w("Local\\CorexTaskbar").as_ptr());
+    if h != 0 { CloseHandle(h); true } else { GetLastError() == 5 }
+}
+// Démarrage auto : tâche planifiée "à l'ouverture de session" avec privilèges maximum
+// (pas de fenêtre UAC à chaque démarrage, pas de limite de 3 jours, ok sur batterie).
+fn autostart(enable: bool) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    if !enable {
+        return Command::new("schtasks").args(["/Delete", "/TN", "CorexTaskbar", "/F"]).creation_flags(0x0800_0000)
+            .status().map_or(false, |s| s.success());
+    }
+    let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => return false };
+    let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{c}</Command></Exec></Actions>
+</Task>"#, u = esc(&user), c = esc(&exe.to_string_lossy()));
+    let mut bytes = vec![0xFFu8, 0xFE]; // BOM UTF-16 LE (schtasks /XML l'exige)
+    for u in xml.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()) }
+    let tmp = std::env::temp_dir().join("corex-taskbar-task.xml");
+    if std::fs::write(&tmp, &bytes).is_err() { return false }
+    let ok = Command::new("schtasks").args(["/Create", "/TN", "CorexTaskbar", "/XML"]).arg(&tmp).arg("/F")
+        .creation_flags(0x0800_0000).status().map_or(false, |s| s.success());
+    let _ = std::fs::remove_file(&tmp);
+    ok
+}
+unsafe fn info(msg: &str) { MessageBoxW(0, w(msg).as_ptr(), w("Corex Taskbar").as_ptr(), 0x40 | 0x1_0000); }
+
 unsafe fn first_run_dialog() {
-    let txt = "Corex Taskbar peut remplacer le menu Démarrer de Windows par le sien.\n\n\
-Pour ça, elle propose de remapper la touche Windows en F24 (au niveau du clavier) :\n\n\
+    let txt = "Corex Taskbar va :\n\n\
+•  démarrer automatiquement avec Windows (tâche planifiée « CorexTaskbar », sans fenêtre UAC à chaque démarrage ; pour la retirer : remove_autostart.bat) ;\n\
+•  tourner en administrateur : c'est nécessaire pour que la touche Windows ouvre ton menu même quand le Gestionnaire des tâches ou une autre app admin est au premier plan.\n\n\
+Elle propose aussi de remapper la touche Windows en F24 (valeur « Scancode Map » dans HKLM\\SYSTEM\\CurrentControlSet\\Control\\Keyboard Layout) :\n\n\
 •  Windows n'ouvrira plus son menu Démarrer avec cette touche : l'app écoute F24 et ouvre le sien.\n\
-•  Il faut les droits administrateur (une fenêtre UAC va s'afficher) : l'app écrit la valeur « Scancode Map » dans HKLM\\SYSTEM\\CurrentControlSet\\Control\\Keyboard Layout.\n\
 •  Un redémarrage du PC est nécessaire pour l'activer.\n\
 •  Les raccourcis clavier Win+… (Win+E, Win+R, etc.) ne marcheront plus au clavier (les boutons de la barre, eux, marchent toujours).\n\
 •  Pour annuler : lance restore_win_key.bat en administrateur, puis redémarre.\n\n\
-Si tu réponds Non, rien n'est modifié : utilise le bouton Démarrer de la barre.\n\n\
+Si tu réponds Non, la touche Windows n'est pas modifiée : utilise le bouton Démarrer de la barre.\n\n\
 Activer le remap de la touche Windows ?";
     let r = MessageBoxW(0, w(txt).as_ptr(), w("Corex Taskbar : première utilisation").as_ptr(), 4 | 0x20 | 0x1_0000 | 0x4_0000);
     set_done();
-    if r == 6 { // IDYES : on relance l'exe en admin avec --remap (il écrit le registre puis quitte)
-        let mut b = [0u16; 520]; let n = GetModuleFileNameW(0, b.as_mut_ptr(), 520) as usize;
-        let mut exe = b[..n].to_vec(); exe.push(0);
-        ShellExecuteW(0, w("runas").as_ptr(), exe.as_ptr(), w("--remap").as_ptr(), null(), 1);
+    autostart(true);
+    if r == 6 { // IDYES
+        if remap(true) { info("La touche Windows est remappée sur F24.\n\nRedémarre le PC pour l'activer.\nPour annuler : restore_win_key.bat (en administrateur).") }
+        else { info("Échec du remap de la touche Windows.") }
     }
 }
 
@@ -694,18 +762,30 @@ fn main() {
     unsafe {
         let args: Vec<String> = std::env::args().collect();
         let has = |f: &str| args.iter().any(|x| x == f);
-        // mode helper (lancé en admin) : écrit / retire le remap puis quitte
-        if has("--remap") || has("--unremap") {
-            let on = has("--remap"); let ok = remap(on);
-            let msg = if !ok { "Échec : il faut les droits administrateur." }
-                else if on { "La touche Windows est remappée sur F24.\n\nRedémarre le PC pour l'activer.\nPour annuler : restore_win_key.bat (en administrateur)." }
-                else { "La touche Windows est restaurée.\n\nRedémarre le PC pour que ce soit actif." };
-            MessageBoxW(0, w(msg).as_ptr(), w("Corex Taskbar").as_ptr(), 0x40 | 0x1_0000);
+        let helper = has("--remap") || has("--unremap") || has("--autostart") || has("--no-autostart");
+
+        // Élevation : sans ça, Windows (UIPI) bloque la touche F24 quand une fenêtre admin a le focus.
+        if !is_elevated() {
+            if !helper && already_running() { return }
+            let params = args.iter().skip(1).map(|a| format!("\"{}\"", a)).collect::<Vec<_>>().join(" ");
+            if let Ok(exe) = std::env::current_exe() {
+                if ShellExecuteW(0, w("runas").as_ptr(), w(&exe.to_string_lossy()).as_ptr(), w(&params).as_ptr(), null(), 1) > 32 { return }
+            }
+            // UAC refusée : on continue sans élevation (F24 ne marchera pas au-dessus des fenêtres admin)
+        }
+
+        if helper {
+            let (ok, msg) = if has("--remap") { (remap(true), "La touche Windows est remappée sur F24.\n\nRedémarre le PC pour l'activer.") }
+                else if has("--unremap") { (remap(false), "La touche Windows est restaurée.\n\nRedémarre le PC pour que ce soit actif.") }
+                else if has("--autostart") { (autostart(true), "Démarrage automatique activé.") }
+                else { (autostart(false), "Démarrage automatique supprimé.") };
+            info(if ok { msg } else { "Échec : il faut les droits administrateur." });
             return;
         }
+
         let _mutex = CreateMutexW(null(), 0, w("Local\\CorexTaskbar").as_ptr());
-        if GetLastError() == 183 { return } // déjà lancée
-        if !setup_done() || has("--setup") { first_run_dialog(); }
+        if _mutex == 0 || GetLastError() == 183 { return } // déjà lancée
+        if (!setup_done() || has("--setup")) && is_elevated() { first_run_dialog(); }
         let reserve = has("--reserve"); // sinon : barre flottante, rien n'est réservé sur les côtés
 
         SetProcessDPIAware();
@@ -724,12 +804,14 @@ fn main() {
         let barw = x - GAP + PAD;
         let bar = mk_surf(hb, ((barw + 2.0 * MX) * s).ceil() as i32, ((BARH + TOPR) * s).ceil() as i32);
 
+        let tbmsg = RegisterWindowMessageW(w("TaskbarCreated").as_ptr());
+        ChangeWindowMessageFilterEx(hb, tbmsg, 1, null_mut()); // Explorer (non admin) doit pouvoir nous prévenir malgré l'élevation
         let boxed = Box::new(App {
             s, bar, menu: None, mpw: (MW * s).ceil() as i32, mph: (MH * s).ceil() as i32, caret: false, reserve,
             bx: 0, by: 0, mx: 0, my: 0, barw, slot, sepx, anim: [0.0; NB], hover: -1,
             tracking: false, timer: false, menu_open: false, mtrack: false, entries: Vec::new(), loaded: false,
             filter: String::new(), shown: Vec::new(), scroll: 0, mh: -1, confirm: -1, saved: false, old_state: 0,
-            tbmsg: RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), done: false,
+            tbmsg, done: false,
         });
         APP = Box::into_raw(boxed);
         let a = app();

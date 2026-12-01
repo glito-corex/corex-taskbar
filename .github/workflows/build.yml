@@ -40,6 +40,7 @@ jobs:
           path: |
             target/x86_64-pc-windows-msvc/release/corex-taskbar.exe
             restore_win_key.bat
+            remove_autostart.bat
           if-no-files-found: error
 
       - name: Release (sur tag v*)
@@ -49,3 +50,4 @@ jobs:
           files: |
             target/x86_64-pc-windows-msvc/release/corex-taskbar.exe
             restore_win_key.bat
+            remove_autostart.bat
