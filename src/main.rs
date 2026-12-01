@@ -60,6 +60,10 @@ extern "system" {
     fn LockWorkStation() -> i32;
     fn DrawTextW(dc: isize, t: *const u16, n: i32, r: *mut RECT, f: u32) -> i32;
     fn RegisterWindowMessageW(s: *const u16) -> u32;
+    fn DestroyWindow(h: isize) -> i32;
+    fn PostMessageW(h: isize, m: u32, w: usize, l: isize) -> i32;
+    fn RegisterHotKey(h: isize, id: i32, m: u32, vk: u32) -> i32;
+    fn MessageBoxW(h: isize, t: *const u16, c: *const u16, f: u32) -> i32;
 }
 #[link(name = "gdi32", kind = "raw-dylib")]
 extern "system" {
@@ -72,6 +76,9 @@ extern "system" {
     fn SetTextColor(dc: isize, c: u32) -> u32;
     fn GetDeviceCaps(dc: isize, i: i32) -> i32;
     fn GdiFlush() -> i32;
+    fn DeleteDC(dc: isize) -> i32;
+    fn DeleteObject(o: isize) -> i32;
+    fn GetTextExtentPoint32W(dc: isize, s: *const u16, n: i32, sz: *mut SIZE) -> i32;
 }
 #[link(name = "shell32", kind = "raw-dylib")]
 extern "system" {
@@ -89,6 +96,16 @@ extern "system" {
     fn FindClose(h: isize) -> i32;
     fn CreateMutexW(a: *const u8, own: i32, name: *const u16) -> isize;
     fn GetLastError() -> u32;
+    fn GetModuleFileNameW(h: isize, buf: *mut u16, n: u32) -> u32;
+}
+#[link(name = "advapi32", kind = "raw-dylib")]
+extern "system" {
+    fn RegCreateKeyExW(h: isize, sub: *const u16, res: u32, class: *const u16, opts: u32, sam: u32,
+                       sec: *const u8, out: *mut isize, disp: *mut u32) -> i32;
+    fn RegSetValueExW(h: isize, name: *const u16, res: u32, ty: u32, data: *const u8, len: u32) -> i32;
+    fn RegQueryValueExW(h: isize, name: *const u16, res: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> i32;
+    fn RegDeleteValueW(h: isize, name: *const u16) -> i32;
+    fn RegCloseKey(h: isize) -> i32;
 }
 
 // ============================== Constantes ==============================
@@ -102,6 +119,9 @@ const MW: f32 = 440.0; const MH: f32 = 560.0; const ROWS: usize = 9; const ROWH:
 const BG: u32 = 0xF21A1B1E; const BORDER: u32 = 0xFF2C2D32; const BTNC: u32 = 0xFF2B2C30; const BTNH: u32 = 0xFF3D3E45;
 const SEPC: u32 = 0xFF3A3B40; const ICON: u32 = 0xFFE9E9EB; const DIM: u32 = 0xFF8C8D94;
 const WM_APP: u32 = 0x8000;
+const WM_FREE: u32 = 0x8001; // destruction différée du menu
+const HKCU: isize = 0x8000_0001u32 as i32 as isize;
+const HKLM: isize = 0x8000_0002u32 as i32 as isize;
 
 // ============================== Canvas (rendu SDF, alpha prémultiplié) ==============================
 struct Canvas { p: *mut u32, w: i32, h: i32 }
@@ -165,6 +185,7 @@ static mut TBITS: *mut u32 = null_mut();
 static mut TWV: i32 = 0;
 static mut THV: i32 = 0;
 static mut FONT: [isize; 2] = [0; 2];
+static mut TBM: isize = 0;
 
 // fl : 1 = centré horizontalement
 unsafe fn text(c: &mut Canvas, s: &str, x: f32, y: f32, w: f32, h: f32, col: u32, font: usize, fl: u32) {
@@ -183,6 +204,25 @@ unsafe fn text(c: &mut Canvas, s: &str, x: f32, y: f32, w: f32, h: f32, col: u32
             if v != 0 { c.put(x + q, y + r, col, v as f32 / 255.0) }
         }
     }
+}
+
+unsafe fn text_init(s: f32, wd: i32) {
+    TWV = wd; THV = (46.0 * s).ceil() as i32;
+    let (dc, bm, bits) = mk_dib(TWV, THV);
+    TDC = dc; TBM = bm; TBITS = bits; SetBkMode(TDC, 1); SetTextColor(TDC, 0x00FF_FFFF);
+    let face = w("Segoe UI");
+    FONT[0] = CreateFontW(-((15.0 * s).round() as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+    FONT[1] = CreateFontW(-((13.0 * s).round() as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+}
+unsafe fn text_free() {
+    if TDC == 0 { return }
+    DeleteObject(FONT[0]); DeleteObject(FONT[1]); DeleteDC(TDC); DeleteObject(TBM);
+    TDC = 0; TBM = 0; TBITS = null_mut(); FONT = [0; 2];
+}
+unsafe fn text_w(s: &str, font: usize) -> i32 {
+    SelectObject(TDC, FONT[font]);
+    let u: Vec<u16> = s.encode_utf16().collect(); let mut sz = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(TDC, u.as_ptr(), u.len() as i32, &mut sz); sz.cx
 }
 
 // ============================== Icônes (grille 24x24 façon Lucide) ==============================
@@ -253,10 +293,10 @@ fn lerp(a: u32, b: u32, t: f32) -> u32 {
 }
 
 // ============================== État ==============================
-struct Surf { hwnd: isize, dc: isize, bits: *mut u32, w: i32, h: i32 }
+struct Surf { hwnd: isize, dc: isize, bm: isize, bits: *mut u32, w: i32, h: i32 }
 struct Entry { name: String, lname: String, path: Vec<u16> }
 struct App {
-    s: f32, bar: Surf, menu: Surf, bx: i32, by: i32, mx: i32, my: i32, barw: f32,
+    s: f32, bar: Surf, menu: Option<Surf>, mpw: i32, mph: i32, caret: bool, reserve: bool, bx: i32, by: i32, mx: i32, my: i32, barw: f32,
     slot: [f32; NB], sepx: [f32; 2], anim: [f32; NB], hover: isize, tracking: bool, timer: bool,
     menu_open: bool, mtrack: bool, entries: Vec<Entry>, loaded: bool, filter: String, shown: Vec<usize>,
     scroll: usize, mh: i32, confirm: i32, saved: bool, old_state: usize, tbmsg: u32, done: bool,
@@ -279,13 +319,13 @@ unsafe fn mk_dib(w: i32, h: i32) -> (isize, isize, *mut u32) {
     SelectObject(dc, bm);
     (dc, bm, bits)
 }
-unsafe fn mk_surf(hwnd: isize, w: i32, h: i32) -> Surf { let (dc, _, bits) = mk_dib(w, h); Surf { hwnd, dc, bits, w, h } }
+unsafe fn mk_surf(hwnd: isize, w: i32, h: i32) -> Surf { let (dc, bm, bits) = mk_dib(w, h); Surf { hwnd, dc, bm, bits, w, h } }
 unsafe fn trim() { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
 
 unsafe fn place(a: &mut App) {
     let s = a.s; let sw = GetSystemMetrics(0); let sh = GetSystemMetrics(1);
     a.bx = (sw - a.bar.w) / 2; a.by = sh - a.bar.h - (GAPB * s) as i32;
-    a.mx = (sw - a.menu.w) / 2; a.my = a.by + (TOPR * s) as i32 - a.menu.h - (12.0 * s) as i32;
+    a.mx = (sw - a.mpw) / 2; a.my = a.by + (TOPR * s) as i32 - a.mph - (12.0 * s) as i32;
 }
 
 // ============================== Taskbar Windows : masquer / restaurer ==============================
@@ -312,7 +352,7 @@ unsafe fn cleanup() {
     if APP.is_null() { return }
     let a = app(); if a.done { return } a.done = true;
     let mut d: APPBARDATA = zeroed(); d.cb_size = size_of::<APPBARDATA>() as u32; d.hwnd = a.bar.hwnd;
-    SHAppBarMessage(1, &mut d); // ABM_REMOVE
+    if a.reserve { SHAppBarMessage(1, &mut d); } // ABM_REMOVE
     let tb = FindWindowW(w("Shell_TrayWnd").as_ptr(), null());
     if tb != 0 {
         d.hwnd = tb; d.lparam = a.old_state as isize; SHAppBarMessage(10, &mut d);
@@ -401,10 +441,12 @@ unsafe extern "system" fn bar_proc(h: isize, m: u32, wp: usize, lp: isize) -> is
             }
             0
         }
-        WM_APP => { if wp == 1 { appbar_setup(a, false) } 0 }
-        0x7E => { place(a); appbar_setup(a, false); render_bar(); 0 }
+        WM_APP => { if wp == 1 && a.reserve { appbar_setup(a, false) } 0 }
+        0x312 => { if wp == 1 { if a.menu_open { menu_hide() } else { menu_show() } } 0 } // touche F24 (= Win remappée)
+        WM_FREE => { if !a.menu_open { menu_free() } 0 }
+        0x7E => { place(a); if a.reserve { appbar_setup(a, false) } render_bar(); 0 }
         0x16 => { if wp != 0 { cleanup() } 0 }
-        _ if m == a.tbmsg => { hide_tb(a); appbar_setup(a, true); 0 } // Explorer a redémarré
+        _ if m == a.tbmsg => { hide_tb(a); if a.reserve { appbar_setup(a, true) } 0 } // Explorer a redémarré
         _ => DefWindowProcW(h, m, wp, lp),
     }
 }
@@ -449,20 +491,23 @@ fn refilter(a: &mut App) {
 }
 unsafe fn render_menu() {
     let a = app(); let s = a.s;
-    let mut c = Canvas { p: a.menu.bits, w: a.menu.w, h: a.menu.h }; c.clear();
-    let (fw, fh) = (a.menu.w as f32, a.menu.h as f32);
+    let (mbits, mw, mh) = match &a.menu { Some(m) => (m.bits, m.w, m.h), None => return };
+    let mut c = Canvas { p: mbits, w: mw, h: mh }; c.clear();
+    let (fw, fh) = (mw as f32, mh as f32);
     c.fill_rr(0.0, 0.0, fw, fh, 22.0 * s, BG);
     c.stroke_rr(0.5, 0.5, fw - 1.0, fh - 1.0, 22.0 * s, 1.0, BORDER);
     // champ de recherche
     c.fill_rr(20.0 * s, 20.0 * s, 400.0 * s, 44.0 * s, 12.0 * s, BTNC);
     let ic = Ico { ox: 34.0 * s, oy: 32.0 * s, k: 0.8 * s, col: DIM };
     ic.ring(&mut c, 11.0, 11.0, 6.0); ic.l(&mut c, (15.5, 15.5), (21.0, 21.0));
+    let mut cx = 58.0 * s;
     if a.filter.is_empty() {
-        text(&mut c, "Rechercher une application", 58.0 * s, 20.0 * s, 350.0 * s, 44.0 * s, DIM, 0, 0);
+        text(&mut c, "Rechercher une application", 62.0 * s, 20.0 * s, 346.0 * s, 44.0 * s, DIM, 0, 0);
     } else {
-        let t = format!("{}|", a.filter);
-        text(&mut c, &t, 58.0 * s, 20.0 * s, 350.0 * s, 44.0 * s, 0xFFF2F2F4, 0, 0);
+        text(&mut c, &a.filter, 58.0 * s, 20.0 * s, 350.0 * s, 44.0 * s, 0xFFF2F2F4, 0, 0);
+        cx += (text_w(&a.filter, 0) as f32 + 1.0).min(348.0 * s);
     }
+    if a.caret { c.fill_rr(cx, 31.0 * s, (1.6 * s).max(1.0), 22.0 * s, 0.0, 0xFFF2F2F4) } // curseur de saisie
     // liste
     for r in 0..ROWS {
         let idx = a.scroll + r; if idx >= a.shown.len() { break }
@@ -489,7 +534,7 @@ unsafe fn render_menu() {
         c.fill_rr(x, by, 94.0 * s, 44.0 * s, 12.0 * s, if hov || conf { BTNH } else { BTNC });
         text(&mut c, if conf { "Confirmer ?" } else { labels[k] }, x, by, 94.0 * s, 44.0 * s, ICON, 1, 1);
     }
-    push(&a.menu, a.mx, a.my);
+    if let Some(m) = &a.menu { push(m, a.mx, a.my) }
 }
 fn menu_hit(a: &App, x: i32, y: i32) -> i32 {
     let lx = x as f32 / a.s; let ly = y as f32 / a.s; let lh = ROWH * ROWS as f32;
@@ -506,14 +551,30 @@ fn menu_hit(a: &App, x: i32, y: i32) -> i32 {
 }
 unsafe fn menu_show() {
     let a = app();
-    if !a.loaded { load_entries(a) }
-    a.filter.clear(); refilter(a); a.scroll = 0; a.mh = -1; a.confirm = -1; a.mtrack = false;
+    menu_free(); // repart d'un état propre
+    let hm = CreateWindowExW(0x80 | 8 | 0x80000, w("CxMenu").as_ptr(), null(), 0x8000_0000, 0, 0, 1, 1, 0, 0,
+                             GetModuleHandleW(null()), null());
+    a.menu = Some(mk_surf(hm, a.mpw, a.mph));
+    text_init(a.s, a.mpw);
+    load_entries(a);
+    a.filter.clear(); refilter(a); a.scroll = 0; a.mh = -1; a.confirm = -1; a.mtrack = false; a.caret = true;
     a.menu_open = true; render_menu();
-    ShowWindow(a.menu.hwnd, 5); SetForegroundWindow(a.menu.hwnd); start_anim(a);
+    ShowWindow(hm, 5); SetForegroundWindow(hm); SetTimer(hm, 3, 530, 0); start_anim(a);
 }
 unsafe fn menu_hide() {
     let a = app(); if !a.menu_open { return }
-    a.menu_open = false; ShowWindow(a.menu.hwnd, 0); start_anim(a); trim();
+    a.menu_open = false;
+    if let Some(m) = &a.menu { ShowWindow(m.hwnd, 0); }
+    start_anim(a);
+    PostMessageW(a.bar.hwnd, WM_FREE, 0, 0); // destruction différée (jamais depuis son propre wndproc)
+}
+// Détruit tout ce que le menu occupe : fenêtre, bitmap, polices, liste des apps.
+unsafe fn menu_free() {
+    let a = app();
+    if let Some(m) = a.menu.take() { DestroyWindow(m.hwnd); DeleteDC(m.dc); DeleteObject(m.bm); }
+    text_free();
+    a.entries = Vec::new(); a.shown = Vec::new(); a.filter = String::new(); a.loaded = false;
+    trim();
 }
 unsafe fn launch(a: &mut App, i: usize) {
     ShellExecuteW(0, w("open").as_ptr(), a.entries[i].path.as_ptr(), null(), null(), 1);
@@ -525,6 +586,7 @@ unsafe extern "system" fn menu_proc(h: isize, m: u32, wp: usize, lp: isize) -> i
     let (x, y) = ((lp & 0xFFFF) as u16 as i16 as i32, ((lp >> 16) & 0xFFFF) as u16 as i16 as i32);
     match m {
         6 => { if wp & 0xFFFF == 0 { menu_hide() } DefWindowProcW(h, m, wp, lp) } // clic ailleurs -> fermer
+        0x113 => { if wp == 3 && a.menu_open { a.caret = !a.caret; render_menu() } 0 }
         0x200 => {
             if !a.mtrack { track(h); a.mtrack = true }
             let i = menu_hit(a, x, y);
@@ -565,6 +627,7 @@ unsafe extern "system" fn menu_proc(h: isize, m: u32, wp: usize, lp: isize) -> i
                 c if c >= 32 => { if let Some(ch) = char::from_u32(c) { a.filter.push(ch) } }
                 _ => {}
             }
+            a.caret = true; SetTimer(h, 3, 530, 0);
             refilter(a); a.scroll = 0; render_menu(); 0
         }
         _ => DefWindowProcW(h, m, wp, lp),
@@ -581,18 +644,77 @@ unsafe fn reg(name: &[u16], p: unsafe extern "system" fn(isize, u32, usize, isiz
     RegisterClassExW(&c);
 }
 
+// ============================== Remap touche Windows -> F24 ==============================
+const KEYK: &str = "SYSTEM\\CurrentControlSet\\Control\\Keyboard Layout";
+// Scancode Map : LWin (E0 5B) et RWin (E0 5C) -> F24 (0x76)
+const MAP: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0x76, 0, 0x5B, 0xE0, 0x76, 0, 0x5C, 0xE0, 0, 0, 0, 0];
+
+unsafe fn reg_open(root: isize, sub: &str) -> Option<isize> {
+    let mut k = 0isize;
+    if RegCreateKeyExW(root, w(sub).as_ptr(), 0, null(), 0, 0x2001F, null(), &mut k, null_mut()) == 0 { Some(k) } else { None }
+}
+unsafe fn remap(enable: bool) -> bool {
+    let k = match reg_open(HKLM, KEYK) { Some(k) => k, None => return false };
+    let name = w("Scancode Map");
+    let r = if enable { RegSetValueExW(k, name.as_ptr(), 0, 3, MAP.as_ptr(), 24) } else { RegDeleteValueW(k, name.as_ptr()) };
+    RegCloseKey(k);
+    r == 0 || (!enable && r == 2) // 2 = valeur déjà absente
+}
+unsafe fn setup_done() -> bool {
+    let k = match reg_open(HKCU, "Software\\CorexTaskbar") { Some(k) => k, None => return false };
+    let (mut v, mut ty, mut len) = (0u32, 0u32, 4u32);
+    let r = RegQueryValueExW(k, w("Setup").as_ptr(), null_mut(), &mut ty, &mut v as *mut u32 as *mut u8, &mut len);
+    RegCloseKey(k); r == 0
+}
+unsafe fn set_done() {
+    if let Some(k) = reg_open(HKCU, "Software\\CorexTaskbar") {
+        let v = 1u32; RegSetValueExW(k, w("Setup").as_ptr(), 0, 4, &v as *const u32 as *const u8, 4); RegCloseKey(k);
+    }
+}
+unsafe fn first_run_dialog() {
+    let txt = "Corex Taskbar peut remplacer le menu Démarrer de Windows par le sien.\n\n\
+Pour ça, elle propose de remapper la touche Windows en F24 (au niveau du clavier) :\n\n\
+•  Windows n'ouvrira plus son menu Démarrer avec cette touche : l'app écoute F24 et ouvre le sien.\n\
+•  Il faut les droits administrateur (une fenêtre UAC va s'afficher) : l'app écrit la valeur « Scancode Map » dans HKLM\\SYSTEM\\CurrentControlSet\\Control\\Keyboard Layout.\n\
+•  Un redémarrage du PC est nécessaire pour l'activer.\n\
+•  Les raccourcis clavier Win+… (Win+E, Win+R, etc.) ne marcheront plus au clavier (les boutons de la barre, eux, marchent toujours).\n\
+•  Pour annuler : lance restore_win_key.bat en administrateur, puis redémarre.\n\n\
+Si tu réponds Non, rien n'est modifié : utilise le bouton Démarrer de la barre.\n\n\
+Activer le remap de la touche Windows ?";
+    let r = MessageBoxW(0, w(txt).as_ptr(), w("Corex Taskbar : première utilisation").as_ptr(), 4 | 0x20 | 0x1_0000 | 0x4_0000);
+    set_done();
+    if r == 6 { // IDYES : on relance l'exe en admin avec --remap (il écrit le registre puis quitte)
+        let mut b = [0u16; 520]; let n = GetModuleFileNameW(0, b.as_mut_ptr(), 520) as usize;
+        let mut exe = b[..n].to_vec(); exe.push(0);
+        ShellExecuteW(0, w("runas").as_ptr(), exe.as_ptr(), w("--remap").as_ptr(), null(), 1);
+    }
+}
+
 fn main() {
     unsafe {
+        let args: Vec<String> = std::env::args().collect();
+        let has = |f: &str| args.iter().any(|x| x == f);
+        // mode helper (lancé en admin) : écrit / retire le remap puis quitte
+        if has("--remap") || has("--unremap") {
+            let on = has("--remap"); let ok = remap(on);
+            let msg = if !ok { "Échec : il faut les droits administrateur." }
+                else if on { "La touche Windows est remappée sur F24.\n\nRedémarre le PC pour l'activer.\nPour annuler : restore_win_key.bat (en administrateur)." }
+                else { "La touche Windows est restaurée.\n\nRedémarre le PC pour que ce soit actif." };
+            MessageBoxW(0, w(msg).as_ptr(), w("Corex Taskbar").as_ptr(), 0x40 | 0x1_0000);
+            return;
+        }
         let _mutex = CreateMutexW(null(), 0, w("Local\\CorexTaskbar").as_ptr());
         if GetLastError() == 183 { return } // déjà lancée
+        if !setup_done() || has("--setup") { first_run_dialog(); }
+        let reserve = has("--reserve"); // sinon : barre flottante, rien n'est réservé sur les côtés
+
         SetProcessDPIAware();
         let dc = GetDC(0); let s = GetDeviceCaps(dc, 88) as f32 / 96.0; ReleaseDC(0, dc);
         let inst = GetModuleHandleW(null()); let cur = LoadCursorW(0, 32512);
         let (cb, cm) = (w("CxBar"), w("CxMenu"));
         reg(&cb, bar_proc, inst, cur); reg(&cm, menu_proc, inst, cur);
-        // TOOLWINDOW | TOPMOST | NOACTIVATE | LAYERED  /  TOOLWINDOW | TOPMOST | LAYERED
+        // TOOLWINDOW | TOPMOST | NOACTIVATE | LAYERED
         let hb = CreateWindowExW(0x80 | 8 | 0x0800_0000 | 0x80000, cb.as_ptr(), null(), 0x8000_0000, 0, 0, 1, 1, 0, 0, inst, null());
-        let hm = CreateWindowExW(0x80 | 8 | 0x80000, cm.as_ptr(), null(), 0x8000_0000, 0, 0, 1, 1, 0, 0, inst, null());
 
         // layout logique
         let mut x = PAD; let mut slot = [0f32; NB]; let mut sepx = [0f32; 2]; let mut si = 0;
@@ -601,26 +723,19 @@ fn main() {
         }
         let barw = x - GAP + PAD;
         let bar = mk_surf(hb, ((barw + 2.0 * MX) * s).ceil() as i32, ((BARH + TOPR) * s).ceil() as i32);
-        let menu = mk_surf(hm, (MW * s).ceil() as i32, (MH * s).ceil() as i32);
 
-        // scratch de rendu de texte (petit : largeur menu x hauteur d'une ligne)
-        TWV = menu.w; THV = (46.0 * s).ceil() as i32;
-        let (tdc, _, tbits) = mk_dib(TWV, THV);
-        TDC = tdc; TBITS = tbits; SetBkMode(TDC, 1); SetTextColor(TDC, 0x00FF_FFFF);
-        let face = w("Segoe UI");
-        FONT[0] = CreateFontW(-((15.0 * s).round() as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
-        FONT[1] = CreateFontW(-((13.0 * s).round() as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
-
-        let app = Box::new(App {
-            s, bar, menu, bx: 0, by: 0, mx: 0, my: 0, barw, slot, sepx, anim: [0.0; NB], hover: -1,
+        let boxed = Box::new(App {
+            s, bar, menu: None, mpw: (MW * s).ceil() as i32, mph: (MH * s).ceil() as i32, caret: false, reserve,
+            bx: 0, by: 0, mx: 0, my: 0, barw, slot, sepx, anim: [0.0; NB], hover: -1,
             tracking: false, timer: false, menu_open: false, mtrack: false, entries: Vec::new(), loaded: false,
             filter: String::new(), shown: Vec::new(), scroll: 0, mh: -1, confirm: -1, saved: false, old_state: 0,
             tbmsg: RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), done: false,
         });
-        APP = Box::into_raw(app);
-        let a = app_ref();
-        place(a); hide_tb(a); appbar_setup(a, true);
+        APP = Box::into_raw(boxed);
+        let a = app();
+        place(a); hide_tb(a); if reserve { appbar_setup(a, true) }
         render_bar(); ShowWindow(hb, 8);
+        RegisterHotKey(hb, 1, 0, 0x87); // VK_F24 (la touche Windows une fois remappée)
         SetTimer(hb, 2, 2000, 0);
         trim();
 
@@ -629,4 +744,3 @@ fn main() {
         cleanup();
     }
 }
-fn app_ref() -> &'static mut App { app() }

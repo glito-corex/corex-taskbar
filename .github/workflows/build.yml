@@ -37,11 +37,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: corex-taskbar
-          path: target/x86_64-pc-windows-msvc/release/corex-taskbar.exe
+          path: |
+            target/x86_64-pc-windows-msvc/release/corex-taskbar.exe
+            restore_win_key.bat
           if-no-files-found: error
 
       - name: Release (sur tag v*)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/x86_64-pc-windows-msvc/release/corex-taskbar.exe
+          files: |
+            target/x86_64-pc-windows-msvc/release/corex-taskbar.exe
+            restore_win_key.bat
